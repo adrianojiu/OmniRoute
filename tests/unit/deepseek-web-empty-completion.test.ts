@@ -157,3 +157,97 @@ test("control: a deepseek-web response that DOES produce content still finishes 
     mock.restore();
   }
 });
+
+// #### Gap found in production (2026-07-26): the transformSSE fix above only covers
+// the no-tools streaming path. Real traffic uses tool-calling (30 tools in the
+// request), which routes through collectSSEContent + buildToolAwareResult instead —
+// a completely different code path that had NO empty-completion detection at all,
+// so the exact same silent-empty-completion bug slipped through with tools present.
+
+test("tool-calling request: DeepSeek finishing with zero fragments (no content, no tool_calls) returns a 502 instead of a synthetic empty success", async () => {
+  const mock = installMock(EMPTY_SSE);
+  try {
+    const executor = new DeepSeekWebExecutor();
+    const result = await executor.execute({
+      model: "default",
+      body: {
+        messages: [{ role: "user", content: "hi" }],
+        tools: [
+          {
+            type: "function",
+            function: { name: "my_tool", description: "test", parameters: { type: "object" } },
+          },
+        ],
+      },
+      stream: true,
+      credentials: { apiKey: "user-token-1" },
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(result.response.status, 502, "must surface a real error, not a synthetic 200");
+    const body = await result.response.json();
+    assert.ok(body.error, "error envelope present");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("control: tool-calling request that DOES produce content still returns 200 (no regression)", async () => {
+  const mock = installMock(OK_SSE);
+  try {
+    const executor = new DeepSeekWebExecutor();
+    const result = await executor.execute({
+      model: "default",
+      body: {
+        messages: [{ role: "user", content: "hi" }],
+        tools: [
+          {
+            type: "function",
+            function: { name: "my_tool", description: "test", parameters: { type: "object" } },
+          },
+        ],
+      },
+      stream: true,
+      credentials: { apiKey: "user-token-1" },
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(result.response.status, 200, "healthy tool-calling completion still succeeds");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("non-streaming, no-tools request: DeepSeek finishing with zero fragments returns a 502 instead of a synthetic empty success", async () => {
+  const mock = installMock(EMPTY_SSE);
+  try {
+    const executor = new DeepSeekWebExecutor();
+    const result = await executor.execute({
+      model: "default",
+      body: { messages: [{ role: "user", content: "hi" }] },
+      stream: false,
+      credentials: { apiKey: "user-token-1" },
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(result.response.status, 502, "must surface a real error, not a synthetic 200");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("control: non-streaming, no-tools request that DOES produce content still returns 200 (no regression)", async () => {
+  const mock = installMock(OK_SSE);
+  try {
+    const executor = new DeepSeekWebExecutor();
+    const result = await executor.execute({
+      model: "default",
+      body: { messages: [{ role: "user", content: "hi" }] },
+      stream: false,
+      credentials: { apiKey: "user-token-1" },
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(result.response.status, 200, "healthy non-streaming completion still succeeds");
+    const body = await result.response.json();
+    assert.equal(body.choices[0].message.content, "Hi there");
+  } finally {
+    mock.restore();
+  }
+});

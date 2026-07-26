@@ -1100,6 +1100,29 @@ export class DeepSeekWebExecutor extends BaseExecutor {
           `call-${Date.now()}`,
           requestedTools
         );
+        // Same silent-empty-completion failure mode as the no-tools streaming path
+        // (transformSSE): chat.deepseek.com can accept the request (HTTP 200) and
+        // reach FINISHED without ever producing a fragment — here that surfaces as
+        // empty content, empty reasoning, AND no parsed tool_calls. Unlike
+        // transformSSE this path buffers the full reply before building a response,
+        // so nothing has reached the client yet — return a real error status
+        // instead of a synthetic 200, so combo's normal HTTP-error failover picks
+        // the next target.
+        if (
+          !cleanedContent.trim() &&
+          !reasoningContent.trim() &&
+          !(toolCalls && toolCalls.length > 0)
+        ) {
+          return {
+            response: errorResponse(
+              502,
+              "DeepSeek returned an empty completion (request accepted, no content or tool_calls produced — likely over the effective context limit)"
+            ),
+            url: COMPLETION_URL,
+            headers: reqHeaders,
+            transformedBody: requestPayload,
+          };
+        }
         return buildToolAwareResult({
           stream: stream !== false,
           clientModel,
@@ -1127,6 +1150,21 @@ export class DeepSeekWebExecutor extends BaseExecutor {
 
       const { content, reasoningContent } = await collectSSEContent(resp.body!, clientModel);
       await cleanupFn();
+      // Same silent-empty-completion failure mode as the streaming/tools paths
+      // above: nothing has reached the client yet on this buffered non-streaming
+      // path, so surface a real error status instead of a synthetic 200 with
+      // empty content — combo's normal HTTP-error failover picks the next target.
+      if (!content.trim() && !reasoningContent.trim()) {
+        return {
+          response: errorResponse(
+            502,
+            "DeepSeek returned an empty completion (request accepted, no content produced — likely over the effective context limit)"
+          ),
+          url: COMPLETION_URL,
+          headers: reqHeaders,
+          transformedBody: requestPayload,
+        };
+      }
       const message: Record<string, string> = { role: "assistant", content };
       if (reasoningContent) message.reasoning_content = reasoningContent;
       const openaiResponse = {
