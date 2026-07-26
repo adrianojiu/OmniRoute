@@ -202,11 +202,44 @@ function transformSSE(deepseekStream: ReadableStream, model: string): ReadableSt
           }
         };
 
+        // Tracks whether ANY delta with real text/reasoning content (or
+        // search citations) was ever emitted. chat.deepseek.com occasionally
+        // accepts a request (HTTP 200) and runs its lifecycle to completion
+        // (a clean FINISHED status) without ever producing a single content
+        // fragment — observed with prompts near/over its effective context
+        // ceiling. That "clean but empty" completion is indistinguishable
+        // from a legitimate short answer once translated into a normal
+        // OpenAI-shape `finish_reason: "stop"` chunk, so combo's response
+        // quality validator (which intentionally treats a clean zero-content
+        // finish as valid, to avoid false-positiving on other providers'
+        // genuinely empty reasoning-model replies) lets it through and the
+        // client gets an empty response despite a 200 upstream. Surfacing it
+        // as an inline SSE `error` payload instead makes it unambiguous —
+        // combo's upstream-error check fails over to the next target.
+        let hasEmittedContent = false;
+
         const { finishOnce: finishStream, hasFinished } = createFinishOnceGuard(() => {
           const citations = appendSearchCitations(searchResults, streamModel);
           if (citations) {
             ensureRole();
             chunk({ content: `\n\n${citations}` });
+            hasEmittedContent = true;
+          }
+          if (!hasEmittedContent) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  error: {
+                    message:
+                      "DeepSeek returned an empty completion (request accepted, no content produced — likely over the effective context limit)",
+                    type: "upstream_error",
+                    code: "DEEPSEEK_EMPTY_COMPLETION",
+                  },
+                })}\n\n`
+              )
+            );
+            controller.close();
+            return;
           }
           ensureRole();
           chunk({}, "stop");
@@ -224,6 +257,7 @@ function transformSSE(deepseekStream: ReadableStream, model: string): ReadableSt
         const sendByPath = (raw: string) => {
           const text = formatStreamContent(raw, streamModel);
           if (!text) return;
+          hasEmittedContent = true;
           ensureRole();
           let path = currentPath;
           if (!path && thinkingModel) path = "thinking";
